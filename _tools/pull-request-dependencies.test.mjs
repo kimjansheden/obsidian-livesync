@@ -50,6 +50,27 @@ test("does not hide an affected package behind a workspace link or alias", () =>
     );
 });
 
+test("identifies a workspace without a recorded name by its folder", () => {
+    /** @param {string} folder @param {string} version */
+    const workspace = (folder, version) => ({
+        [`node_modules/${folder}`]: { link: true, resolved: `packages/${folder}` },
+        [`packages/${folder}`]: { version },
+    });
+    assert.equal(evaluate(lock(workspace("engine", "8.1.0")), [alert()]).ok, true);
+    assert.equal(evaluate(lock(workspace("vite", "8.1.6")), [alert()]).ok, true);
+    assert.equal(evaluate(lock(workspace("vite", "8.1.0")), [alert()]).ok, false);
+    assert.equal(
+        evaluate(
+            lock({
+                "node_modules/alias": { link: true, resolved: "packages/vite" },
+                "packages/vite": { version: "8.1.0" },
+            }),
+            [alert()]
+        ).ok,
+        false
+    );
+});
+
 test("rejects unresolved, escaping, malformed, and chained workspace links", () => {
     for (const resolved of [
         undefined,
@@ -66,6 +87,8 @@ test("rejects unresolved, escaping, malformed, and chained workspace links", () 
     for (const target of [
         {},
         { name: "vite" },
+        { name: 1, version: "8.1.6" },
+        { version: "invalid" },
         { name: "vite", version: "invalid" },
         { name: "vite", version: "8.1.6", link: true },
     ]) {

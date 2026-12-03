@@ -36,13 +36,14 @@ export function evaluatePullRequestDependencies(lock, alerts) {
                     resolved.split("/").some((part) => !part || part === "." || part === "..") ||
                     !target ||
                     target.link ||
-                    typeof target.name !== "string" ||
+                    (target.name !== undefined && typeof target.name !== "string") ||
                     !semver.valid(target.version)
                 ) {
                     errors.push(`The candidate has an unverified workspace link at ${path}.`);
                     continue;
                 }
-                installed = target;
+                // npm leaves `name` out of a workspace entry whose folder carries the package name.
+                installed = { ...target, name: target.name ?? resolved.split("/").at(-1) };
             }
             // Aliases and workspace links are identified by the installed package, not the import name.
             if (
