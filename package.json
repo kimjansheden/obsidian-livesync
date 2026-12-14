@@ -189,7 +189,7 @@
         "@smithy/types": "^4.14.3",
         "@smithy/util-retry": "^4.4.5",
         "@vrtmrz/browser-ui-kit": "0.1.0",
-        "@vrtmrz/livesync-commonlib": "https://github.com/kimjansheden/livesync-commonlib/releases/download/0.1.19-security.34/vrtmrz-livesync-commonlib-0.1.19-security.34.tgz",
+        "@vrtmrz/livesync-commonlib": "https://github.com/kimjansheden/livesync-commonlib/releases/download/0.1.19-security.35/vrtmrz-livesync-commonlib-0.1.19-security.35.tgz",
         "@vrtmrz/obsidian-plugin-kit": "0.1.4",
         "@vrtmrz/ui-interactions": "0.1.2",
         "diff-match-patch": "^1.0.5",
@@ -219,7 +219,8 @@
         "glob": "14.0.6",
         "deepmerge": "$deepmerge",
         "@aws-sdk/xml-builder": "3.972.31",
-        "picomatch": "$picomatch"
+        "picomatch": "$picomatch",
+        "css-what": "8.1.0"
     },
     "workspaces": [
         "src/apps/cli",
