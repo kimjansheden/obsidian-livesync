@@ -219,7 +219,8 @@
         "glob": "14.0.6",
         "deepmerge": "$deepmerge",
         "@aws-sdk/xml-builder": "3.972.31",
-        "picomatch": "$picomatch"
+        "picomatch": "$picomatch",
+        "css-what": "8.1.0"
     },
     "workspaces": [
         "src/apps/cli",
