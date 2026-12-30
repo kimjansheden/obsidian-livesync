@@ -19,7 +19,10 @@ import type { InjectableServiceHub } from "@vrtmrz/livesync-commonlib/compat/ser
 import type { LiveSyncCore } from "@/main.ts";
 import { initialiseWorkerModule } from "@vrtmrz/livesync-commonlib/compat/worker/bgWorker";
 import { manifestVersion, packageVersion } from "@vrtmrz/livesync-commonlib/compat/common/coreEnvVars";
-import type { VaultScanOutcome } from "@vrtmrz/livesync-commonlib/compat/services/base/IService";
+import type {
+    PreparedLocalConnection,
+    VaultScanOutcome,
+} from "@vrtmrz/livesync-commonlib/compat/services/base/IService";
 import { compatGlobal, type CompatTimeoutHandle } from "@vrtmrz/livesync-commonlib/compat/common/coreEnvFunctions";
 
 function isIndexedDbReadFailure(error: unknown): boolean {
@@ -322,11 +325,16 @@ export class ModuleLiveSyncMain extends AbstractModule {
         // this.addUIs();
         this._log($msg("moduleLiveSyncMain.logPluginVersion", { manifestVersion, packageVersion }));
         await this.services.setting.loadSettings();
-        const prepared =
-            this.services.API.isMobile?.() === true &&
-            this.settings.isConfigured &&
-            !this.core.services.appLifecycle.hasUnloaded()
-                ? this.services.database.prepareLocalConnection?.()
+        let prepared: PreparedLocalConnection | undefined;
+        const stopPreparing =
+            this.services.API.isMobile?.() === true && this.settings.isConfigured
+                ? this.services.appLifecycle.onSettingLoaded.addHandler(() => {
+                      // Give the settings store the first IndexedDB open, before the larger sync database.
+                      if (!this.services.appLifecycle.hasUnloaded()) {
+                          prepared = this.services.database.prepareLocalConnection?.();
+                      }
+                      return Promise.resolve(true);
+                  }, 25)
                 : undefined;
         try {
             if (!(await this.services.appLifecycle.onSettingLoaded())) {
@@ -342,6 +350,7 @@ export class ModuleLiveSyncMain extends AbstractModule {
                 prepared
             );
         } finally {
+            stopPreparing?.();
             await prepared?.dispose().catch((error: unknown) => this._log(error, LOG_LEVEL_VERBOSE));
         }
         // this.core.$$realizeSettingSyncMode = this.core.$$realizeSettingSyncMode.bind(this);

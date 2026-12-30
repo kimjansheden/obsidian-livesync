@@ -2,7 +2,12 @@ import { MarkdownRenderChild, MarkdownRenderer, Notice, Platform, type MarkdownV
 import { serialized } from "octagonal-wheels/concurrency/lock";
 import { Semaphore } from "octagonal-wheels/concurrency/semaphore";
 import { LiveSyncJournalReplicator } from "@vrtmrz/livesync-commonlib/compat/replication/journal/LiveSyncJournalReplicator";
-import type { FilePath, FilePathWithPrefix, MetaEntry } from "@vrtmrz/livesync-commonlib/compat/common/types";
+import {
+    REMOTE_MINIO,
+    type FilePath,
+    type FilePathWithPrefix,
+    type MetaEntry,
+} from "@vrtmrz/livesync-commonlib/compat/common/types";
 import { readAsBlob } from "@vrtmrz/livesync-commonlib/compat/common/utils";
 import type { LiveSyncCore } from "@/main";
 import { ServiceFileHandler } from "@/serviceModules/FileHandler";
@@ -11,6 +16,7 @@ import {
     AttachmentCache,
     MAX_CACHED_ATTACHMENT_BYTES,
     canCacheAttachment,
+    validAttachmentPath,
     type AttachmentCacheRecord,
 } from "./AttachmentCache";
 import { MobileAttachmentCacheIO, sha256Buffer } from "./MobileAttachmentCacheIO";
@@ -41,6 +47,8 @@ export class OnDemandAttachments {
     cache?: AttachmentCache;
     private readonly links = new DeferredAttachmentLinks([]);
     private disposed = false;
+    private initialising?: Promise<boolean>;
+    private layoutReady = false;
     private failureNotice?: Notice;
     private batch?: Promise<AttachmentBatchResult>;
     private batchControl?: AttachmentBatch;
@@ -68,11 +76,12 @@ export class OnDemandAttachments {
             this.preparationNotice?.hide();
             this.failureNotice?.hide();
         });
+        const fileHandler = this.core.serviceModules.fileHandler;
+        if (fileHandler instanceof ServiceFileHandler) {
+            fileHandler.isAttachmentProtected = (path) => this.isProtected(path);
+        }
         s.vault.isTargetFile.addHandler(
-            (file) =>
-                Promise.resolve(
-                    !this.recoveryRequired && !this.cache?.isDeferred(typeof file === "string" ? file : file.path)
-                ),
+            async (file) => !(await this.isProtected(typeof file === "string" ? file : file.path)),
             -1000
         );
         s.setting.onSettingRealised.addHandler(() => {
@@ -81,27 +90,43 @@ export class OnDemandAttachments {
         });
         s.appLifecycle.onUnload.addHandler(async () => {
             await this.stopOffloading();
+            await this.initialising;
             await this.recoveryIO?.waitForRecoveryMetadata();
             return true;
         });
-        s.appLifecycle.onSettingLoaded.addHandler(async () => {
-            try {
-                await this.initialise();
-                return true;
-            } catch {
-                this.recoveryRequired = true;
-                s.appLifecycle.setSuspended(true);
-                new Notice(
-                    "The attachment cache could not be opened. Synchronisation is paused to preserve its originals.",
-                    0
-                );
-                return false;
-            }
+        s.appLifecycle.onSettingLoaded.addHandler(() => {
+            const settings = s.setting.currentSettings();
+            // Object Storage can start receiving notes before the offloaded-attachment registry is needed.
+            return settings.isConfigured &&
+                settings.remoteType === REMOTE_MINIO &&
+                settings.syncOnStart &&
+                s.API.isOnline &&
+                !settings.suspendFileWatching &&
+                !settings.suspendParseReplicationResult &&
+                !settings.versionUpFlash
+                ? Promise.resolve(true)
+                : this.ensureInitialised();
         }, 100);
         s.appLifecycle.onLayoutReady.addHandler(() => {
-            this.installViewHooks();
+            this.layoutReady = true;
+            if (this.cache) this.installViewHooks();
             return Promise.resolve(true);
         });
+        const { replicationCycleCount, replicationResultCount, storageApplyingCount } = s.replication;
+        const startAfterSync = () => {
+            if (
+                s.appLifecycle.isReady() &&
+                !s.appLifecycle.isSuspended() &&
+                replicationCycleCount.value === 0 &&
+                replicationResultCount.value === 0 &&
+                storageApplyingCount.value === 0
+            )
+                void this.ensureInitialised();
+        };
+        for (const count of [replicationCycleCount, replicationResultCount, storageApplyingCount]) {
+            count.onChanged(startAfterSync);
+            plugin.register(() => count.offChanged(startAfterSync));
+        }
         plugin.addCommand({
             id: "recover-attachment-originals",
             name: "Recover preserved attachment originals",
@@ -145,6 +170,33 @@ export class OnDemandAttachments {
         if (!(replicator instanceof LiveSyncJournalReplicator))
             throw new Error("On-demand attachments require R2 journal synchronisation");
         return replicator;
+    }
+
+    private async isProtected(path: string): Promise<boolean> {
+        if (this.recoveryRequired) return true;
+        if (!validAttachmentPath(path)) return false;
+        if (!(await this.ensureInitialised())) return true;
+        return this.cache?.isDeferred(path) ?? false;
+    }
+
+    private ensureInitialised(): Promise<boolean> {
+        return (this.initialising ??= this.initialise()
+            .then(() => {
+                if (this.layoutReady && this.cache) this.installViewHooks();
+                return true;
+            })
+            .catch(() => {
+                this.recoveryRequired = true;
+                const lifecycle = this.core.services.appLifecycle;
+                if (!this.disposed && !lifecycle.hasUnloaded()) {
+                    lifecycle.setSuspended(true);
+                    new Notice(
+                        "The attachment cache could not be opened. Synchronisation is paused to preserve its originals.",
+                        0
+                    );
+                }
+                return false;
+            }));
     }
 
     private async initialise(): Promise<void> {
@@ -256,6 +308,7 @@ export class OnDemandAttachments {
     }
 
     async recoverOriginals(): Promise<void> {
+        await this.ensureInitialised();
         const io = this.recoveryIO,
             s = this.core.services;
         if (!io || this.recovering || this.batch || this.disposed)
@@ -337,6 +390,7 @@ export class OnDemandAttachments {
     }
 
     private async runDehydrate(control: AttachmentBatch): Promise<AttachmentBatchResult> {
+        await this.ensureInitialised();
         const s = this.core.services,
             cache = this.cache;
         if (!cache || !s.appLifecycle.isReady() || this.disposed)
@@ -431,6 +485,7 @@ export class OnDemandAttachments {
     }
 
     async restoreAll(): Promise<void> {
+        await this.ensureInitialised();
         const cache = this.cache;
         if (!cache) throw new Error("The attachment cache is unavailable");
         for (const path of cache.paths) await cache.hydrate(path);
