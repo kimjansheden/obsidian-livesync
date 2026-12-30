@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { IDBKeyRange as BrowserKeyRange } from "fake-indexeddb";
 import {
     ReplicationQueuePersistence,
     QUEUE_RECORD_PREFIX,
@@ -63,6 +64,25 @@ describe("durable replication queue records", () => {
             else if (kind === "delete") expect(records).toEqual([]);
             else expect(records.find((entry) => entry.doc._id === changed.doc._id)).toEqual(changed);
             expect(restarted.map.has(`${QUEUE_SNAPSHOT_KEY}:pending`)).toBe(false);
+        }
+    });
+
+    it("reopens queue records with an IndexedDB range that excludes unrelated vault metadata", async () => {
+        vi.stubGlobal("IDBKeyRange", BrowserKeyRange);
+        try {
+            const f = fixture();
+            await f.persistence.migrate([{ id: "å", record: record("å") }], []);
+            f.map.set("on-demand-attachments-v1-vault.jpg", { version: 1 });
+            const enumerate = vi.fn(async (range?: IDBValidKey | IDBKeyRange) => {
+                expect(range).toBeInstanceOf(BrowserKeyRange);
+                return [...f.map.keys()].filter((key) => (range as IDBKeyRange).includes(key));
+            });
+            f.store.keys = enumerate;
+
+            expect((await f.persistence.load()).records).toEqual([record("å")]);
+            expect(enumerate).toHaveBeenCalledOnce();
+        } finally {
+            vi.unstubAllGlobals();
         }
     });
 

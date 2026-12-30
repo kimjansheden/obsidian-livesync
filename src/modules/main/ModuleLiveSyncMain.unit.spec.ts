@@ -5,6 +5,7 @@ import { performFullScan } from "@vrtmrz/livesync-commonlib/compat/serviceFeatur
 import { prepareDatabaseForUse } from "@vrtmrz/livesync-commonlib/compat/serviceFeatures/prepareDatabaseForUse";
 import { EVEN } from "@vrtmrz/livesync-commonlib/compat/common/models/shared.const.symbols";
 import { REMOTE_MINIO } from "@vrtmrz/livesync-commonlib/compat/common/types";
+import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
 import type {
     DatabasePreparationOptions,
     VaultScanOutcome,
@@ -84,6 +85,7 @@ function createStartupHarness(options: StartupOptions) {
     const services = {
         context: createServiceContext(),
         API: {
+            isOnline: false,
             addLog: vi.fn(),
             addCommand: vi.fn(),
             registerWindow: vi.fn(),
@@ -187,6 +189,8 @@ function createStartupHarness(options: StartupOptions) {
             parseSynchroniseResult,
             replicate: vi.fn(phase("replicate")),
             replicateByEvent: vi.fn(phase("replicateByEvent")),
+            databaseQueueCount: reactiveSource(0),
+            storageApplyingCount: reactiveSource(0),
         },
         control: { applySettings: vi.fn(phase("applySettings")) },
     };
@@ -286,9 +290,13 @@ describe("deferred mobile scan lifecycle", () => {
         await vi.runAllTimersAsync();
     });
 
-    it("starts the offline scan within its bound even while the initial remote operation remains pending", async () => {
+    it.each([
+        { online: false, bound: 5_000 },
+        { online: true, bound: 10_000 },
+    ])("starts reconciliation within $bound ms when initial replication stalls", async ({ online, bound }) => {
         vi.useFakeTimers();
         const h = createMobileLifecycleHarness();
+        h.services.API.isOnline = online;
         let finish!: () => void;
         h.services.replication.replicate.mockImplementation(
             () =>
@@ -297,11 +305,35 @@ describe("deferred mobile scan lifecycle", () => {
                 })
         );
         await h.module._onLiveSyncReady();
-        await vi.advanceTimersByTimeAsync(4_999);
+        await vi.advanceTimersByTimeAsync(bound - 1);
         expect(h.services.vault.scanVault).not.toHaveBeenCalled();
         await vi.advanceTimersByTimeAsync(1);
         expect(h.services.vault.scanVault).toHaveBeenCalledOnce();
         finish();
+        await vi.runAllTimersAsync();
+        expect(h.services.vault.scanVault).toHaveBeenCalledOnce();
+    });
+
+    it("lets an online first receive reach storage before starting the bulk scan", async () => {
+        vi.useFakeTimers();
+        const h = createMobileLifecycleHarness();
+        h.services.API.isOnline = true;
+        let finish!: () => void;
+        h.services.replication.replicate.mockImplementation(
+            () => new Promise((resolve) => (finish = () => resolve(true)))
+        );
+        await h.module._onLiveSyncReady();
+        await vi.advanceTimersByTimeAsync(5_001);
+        expect(h.services.vault.scanVault).not.toHaveBeenCalled();
+        h.services.replication.databaseQueueCount.value = 1;
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.services.vault.scanVault).not.toHaveBeenCalled();
+        h.services.replication.storageApplyingCount.value = 1;
+        h.services.replication.databaseQueueCount.value = 0;
+        await vi.advanceTimersByTimeAsync(0);
+        expect(h.services.vault.scanVault).not.toHaveBeenCalled();
+        h.services.replication.storageApplyingCount.value = 0;
         await vi.runAllTimersAsync();
         expect(h.services.vault.scanVault).toHaveBeenCalledOnce();
     });

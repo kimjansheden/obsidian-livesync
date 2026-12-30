@@ -70,21 +70,30 @@ export class ModuleLiveSyncMain extends AbstractModule {
                     await this.services.replication.replicate();
                 } finally {
                     this.initialReplicationPending = false;
-                    if (this.startupScanDeadline) compatGlobal.clearTimeout(this.startupScanDeadline);
-                    this.startupScanDeadline = undefined;
                     this.startDeferredMobileStartup();
                 }
             });
         }
-        if (this.initialReplicationPending) {
-            // Incoming notes get the first storage operations; an unavailable remote cannot hold back offline work.
+        const { databaseQueueCount, storageApplyingCount } = this.services.replication;
+        if (
+            !this.deferredScanComplete &&
+            !this.deferredScanRun &&
+            this.initialReplicationStarted &&
+            (this.initialReplicationPending || databaseQueueCount.value > 0 || storageApplyingCount.value > 0)
+        ) {
+            // Give the first receive time to reach storage. An unavailable remote still has a bounded grace period.
             if (!this.startupScanDeadline)
-                this.startupScanDeadline = compatGlobal.setTimeout(() => {
-                    this.startupScanDeadline = undefined;
-                    this.startDeferredScan();
-                }, 5_000);
+                this.startupScanDeadline = compatGlobal.setTimeout(
+                    () => {
+                        this.startupScanDeadline = undefined;
+                        this.startDeferredScan();
+                    },
+                    this.services.API.isOnline ? 10_000 : 5_000
+                );
             return;
         }
+        if (this.startupScanDeadline) compatGlobal.clearTimeout(this.startupScanDeadline);
+        this.startupScanDeadline = undefined;
         this.startDeferredScan();
         void this.retryPostScanReplication();
     }
@@ -439,6 +448,12 @@ export class ModuleLiveSyncMain extends AbstractModule {
         services.appLifecycle.onReady.addHandler(this._onLiveSyncReady.bind(this));
         services.appLifecycle.onWireUpEvents.addHandler(this._wireUpEvents.bind(this));
         services.appLifecycle.onLoad.addHandler(this._onLiveSyncLoad.bind(this));
+        const { databaseQueueCount, storageApplyingCount } = services.replication;
+        const releaseStartupScan = () => {
+            if (this.startupScanDeadline && !this.initialReplicationPending) this.startDeferredMobileStartup();
+        };
+        databaseQueueCount.onChanged(releaseStartupScan);
+        storageApplyingCount.onChanged(releaseStartupScan);
         services.appLifecycle.onResumed.addHandler(() => {
             this.readinessAttempts = 0;
             this.postScanRetryBudget = 1;
@@ -454,6 +469,8 @@ export class ModuleLiveSyncMain extends AbstractModule {
             this.deferredStopped = true;
             this.resumeRequested = false;
             this.clearDeferredTimers();
+            databaseQueueCount.offChanged(releaseStartupScan);
+            storageApplyingCount.offChanged(releaseStartupScan);
             return Promise.resolve(true);
         });
     }
