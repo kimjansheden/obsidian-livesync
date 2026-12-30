@@ -322,16 +322,28 @@ export class ModuleLiveSyncMain extends AbstractModule {
         // this.addUIs();
         this._log($msg("moduleLiveSyncMain.logPluginVersion", { manifestVersion, packageVersion }));
         await this.services.setting.loadSettings();
-        if (!(await this.services.appLifecycle.onSettingLoaded())) {
-            this._log($msg("moduleLiveSyncMain.logPluginInitCancelled"), LOG_LEVEL_NOTICE);
-            return false;
+        const prepared =
+            this.services.API.isMobile?.() === true &&
+            this.settings.isConfigured &&
+            !this.core.services.appLifecycle.hasUnloaded()
+                ? this.services.database.prepareLocalConnection?.()
+                : undefined;
+        try {
+            if (!(await this.services.appLifecycle.onSettingLoaded())) {
+                this._log($msg("moduleLiveSyncMain.logPluginInitCancelled"), LOG_LEVEL_NOTICE);
+                return false;
+            }
+            if (this.core.services.appLifecycle.hasUnloaded()) return false;
+            await this.services.database.openDatabase(
+                {
+                    databaseEvents: this.services.databaseEvents,
+                    replicator: this.services.replicator,
+                },
+                prepared
+            );
+        } finally {
+            await prepared?.dispose().catch((error: unknown) => this._log(error, LOG_LEVEL_VERBOSE));
         }
-        // Do not open the database for a host which has been unloaded in the meantime.
-        if (this.core.services.appLifecycle.hasUnloaded()) return false;
-        await this.services.database.openDatabase({
-            databaseEvents: this.services.databaseEvents,
-            replicator: this.services.replicator,
-        });
         // this.core.$$realizeSettingSyncMode = this.core.$$realizeSettingSyncMode.bind(this);
         // this.$$parseReplicationResult = this.$$parseReplicationResult.bind(this);
         // this.$$replicate = this.$$replicate.bind(this);

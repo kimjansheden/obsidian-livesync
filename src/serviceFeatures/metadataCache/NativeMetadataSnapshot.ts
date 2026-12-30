@@ -35,6 +35,7 @@ interface Snapshot {
 const maxDecodedBytes = 256 * 1024 * 1024;
 const maxPackedBytes = 64 * 1024 * 1024;
 const maxHeaderBytes = 1024;
+const captureBatchSize = 256;
 const prefix = new Uint8Array([76, 83, 77, 67, 49, 0]);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -69,7 +70,12 @@ export async function encodeNativeMetadataSnapshot(snapshot: Snapshot): Promise<
     const bytes = encoder.encode(JSON.stringify(snapshot));
     if (bytes.byteLength > maxDecodedBytes) throw new Error("Metadata snapshot exceeds its size bound");
     const header = encoder.encode(
-        JSON.stringify({ format: 1, bytes: bytes.byteLength, sha256: await digest(bytes.buffer) })
+        JSON.stringify({
+            format: 1,
+            appVersion: snapshot.appVersion,
+            bytes: bytes.byteLength,
+            sha256: await digest(bytes.buffer),
+        })
     );
     const packed = await readBounded(
         new Blob([bytes]).stream().pipeThrough(new CompressionStream("gzip")),
@@ -97,6 +103,7 @@ export async function decodeNativeMetadataSnapshot(bytes: ArrayBuffer, appVersio
         throw new Error("Invalid metadata snapshot header");
     const header = JSON.parse(decoder.decode(data.subarray(start, start + headerLength))) as {
         format?: unknown;
+        appVersion?: unknown;
         bytes?: unknown;
         sha256?: unknown;
     };
@@ -109,8 +116,29 @@ export async function decodeNativeMetadataSnapshot(bytes: ArrayBuffer, appVersio
         !/^[a-f0-9]{64}$/u.test(header.sha256)
     )
         throw new Error("Invalid metadata snapshot bounds");
+    if (header.appVersion !== undefined && header.appVersion !== appVersion) {
+        throw new Error("Unsupported metadata snapshot");
+    }
+    const packed = new Blob([data.subarray(start + headerLength)]);
+    if (header.appVersion === undefined) {
+        // Legacy snapshots start with a version field before the metadata.
+        const probe = packed.stream().pipeThrough(new DecompressionStream("gzip")).getReader();
+        try {
+            const first = await probe.read();
+            if (!first.done) {
+                const prefixText = new TextDecoder().decode(first.value.subarray(0, maxHeaderBytes));
+                const legacyVersion = /^\{"format":1,"appVersion":"([\d.]+)","metadata":/u.exec(prefixText)?.[1];
+                if (legacyVersion !== undefined && legacyVersion !== appVersion) {
+                    throw new Error("Unsupported metadata snapshot");
+                }
+            }
+        } finally {
+            await probe.cancel().catch(() => {});
+            probe.releaseLock();
+        }
+    }
     const unpacked = await readBounded(
-        new Blob([data.subarray(start + headerLength)]).stream().pipeThrough(new DecompressionStream("gzip")),
+        packed.stream().pipeThrough(new DecompressionStream("gzip")),
         header.bytes as number
     );
     if (unpacked.byteLength !== header.bytes || (await digest(unpacked)) !== header.sha256)
@@ -328,12 +356,26 @@ export class NativeMetadataSnapshot {
     private async capture(): Promise<boolean> {
         const database = this.host.db;
         if (!this.active || !database || !this.host.initialized || this.host.inProgressTaskCount !== 0) return false;
-        const tx = database.transaction("metadata", "readonly"),
-            keys = await tx.store.getAllKeys(),
-            values = await tx.store.getAll();
+        const tx = database.transaction("metadata", "readonly");
+        const store = tx.store;
+        const metadata: Record<string, unknown> = Object.create(null);
+        let lower: string | undefined;
+        for (;;) {
+            if (!this.active || database !== this.host.db || this.host.inProgressTaskCount !== 0) return false;
+            const range = lower === undefined ? undefined : IDBKeyRange.lowerBound(lower, true);
+            const [keys, values] = await Promise.all([
+                store.getAllKeys(range, captureBatchSize),
+                store.getAll(range, captureBatchSize),
+            ]);
+            if (keys.length !== values.length) return false;
+            for (let index = 0; index < keys.length; index++) {
+                metadata[keys[index]] = values[index];
+            }
+            if (keys.length < captureBatchSize) break;
+            lower = keys[keys.length - 1];
+        }
         await tx.done;
         if (!this.active || database !== this.host.db || this.host.inProgressTaskCount !== 0) return false;
-        const metadata = Object.fromEntries(keys.map((key, index) => [key, values[index]]));
         const bytes = await encodeNativeMetadataSnapshot({ format: 1, appVersion: this.appVersion, metadata });
         if (!this.active || database !== this.host.db) return false;
         await this.io.writeMetadataSnapshot(bytes);

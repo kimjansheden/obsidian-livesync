@@ -19,6 +19,21 @@ const rows = {
     c: { v: 1, frontmatter: { category: "synthetic", enabled: true } },
 };
 const snapshot = (metadata: Record<string, unknown> = rows) => ({ format: 1 as const, appVersion: version, metadata });
+function changeHeader(bytes: ArrayBuffer, edit: (header: Record<string, unknown>) => void): ArrayBuffer {
+    const previousLength = new DataView(bytes).getUint32(6, true);
+    const header = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 10, previousLength))) as Record<
+        string,
+        unknown
+    >;
+    edit(header);
+    const encoded = new TextEncoder().encode(JSON.stringify(header));
+    const changed = new Uint8Array(10 + encoded.length + bytes.byteLength - 10 - previousLength);
+    changed.set(new Uint8Array(bytes, 0, 6));
+    new DataView(changed.buffer).setUint32(6, encoded.length, true);
+    changed.set(encoded, 10);
+    changed.set(new Uint8Array(bytes, 10 + previousLength), 10 + encoded.length);
+    return changed.buffer;
+}
 const cleanups: (() => Promise<unknown>)[] = [];
 beforeEach(() => vi.stubGlobal("window", globalThis));
 afterEach(async () => {
@@ -109,6 +124,21 @@ describe("bounded native metadata snapshots", () => {
         await expect(decodeNativeMetadataSnapshot(changed, version)).rejects.toThrow();
         await expect(decodeNativeMetadataSnapshot(packed, "99.0.0")).rejects.toThrow("Unsupported");
     });
+    it("rejects an incompatible header before allocating a decompression stream", async () => {
+        const packed = await encodeNativeMetadataSnapshot(snapshot());
+        const decompression = vi.fn();
+        vi.stubGlobal("DecompressionStream", decompression);
+        await expect(decodeNativeMetadataSnapshot(packed, "99.0.0")).rejects.toThrow("Unsupported");
+        expect(decompression).not.toHaveBeenCalled();
+    });
+    it("accepts matching legacy caches and rejects legacy caches for another version", async () => {
+        const packed = await encodeNativeMetadataSnapshot(snapshot());
+        const legacy = changeHeader(packed, (header) => {
+            delete header.appVersion;
+        });
+        expect(await decodeNativeMetadataSnapshot(legacy, version)).toEqual(snapshot());
+        await expect(decodeNativeMetadataSnapshot(legacy, "99.0.0")).rejects.toThrow("Unsupported");
+    });
     it("rejects truncated headers and excessive declared header lengths", async () => {
         await expect(decodeNativeMetadataSnapshot(new ArrayBuffer(3), version)).rejects.toThrow("header");
         const bytes = await encodeNativeMetadataSnapshot(snapshot());
@@ -117,16 +147,10 @@ describe("bounded native metadata snapshots", () => {
     });
     it.each([1, 2 ** 31])("bounds decompression before accepting declared content size %s", async (size) => {
         const bytes = await encodeNativeMetadataSnapshot(snapshot());
-        const length = new DataView(bytes).getUint32(6, true);
-        const header = JSON.parse(new TextDecoder().decode(new Uint8Array(bytes, 10, length))) as { bytes: number };
-        header.bytes = size;
-        const encoded = new TextEncoder().encode(JSON.stringify(header));
-        const changed = new Uint8Array(10 + encoded.length + bytes.byteLength - 10 - length);
-        changed.set(new Uint8Array(bytes, 0, 6));
-        new DataView(changed.buffer).setUint32(6, encoded.length, true);
-        changed.set(encoded, 10);
-        changed.set(new Uint8Array(bytes, 10 + length), 10 + encoded.length);
-        await expect(decodeNativeMetadataSnapshot(changed.buffer, version)).rejects.toThrow(/bound/);
+        const changed = changeHeader(bytes, (header) => {
+            header.bytes = size;
+        });
+        await expect(decodeNativeMetadataSnapshot(changed, version)).rejects.toThrow(/bound/);
     });
     it.each([new Date("2000-01-01"), new Map([["a", 1]]), [undefined], Infinity])(
         "leaves non-JSON native values to the original loader: %s",
@@ -236,6 +260,20 @@ describe("the real IndexedDB preload boundary", () => {
             snapshot()
         );
         expect(await h.canonical()).toEqual(Object.values(rows));
+    });
+    it("captures all canonical records across more than one bounded read", async () => {
+        const nativeRows = Object.fromEntries(
+            Array.from({ length: 270 }, (_, index) => [`note-${String(index).padStart(3, "0")}`, { index }])
+        );
+        const h = await fixture(nativeRows);
+        await h.host._preload();
+        const component = h.create();
+        const reads = vi.spyOn(IDBObjectStore.prototype, "getAll");
+        expect(await component.prepare()).toBe(true);
+        expect(reads.mock.calls.map(([, count]) => count)).toEqual([256, 256]);
+        expect(await decodeNativeMetadataSnapshot(h.io.writeMetadataSnapshot.mock.calls[0][0], version)).toEqual(
+            snapshot(nativeRows)
+        );
     });
     it("refuses preparation while native indexing is active or the component is unloaded", async () => {
         const h = await fixture();
