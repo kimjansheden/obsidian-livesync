@@ -216,7 +216,7 @@
         },
         "moment": "2.31.0",
         "minimatch": "$minimatch",
-        "glob": "14.0.6",
+        "glob": "15.0.20",
         "deepmerge": "$deepmerge",
         "@aws-sdk/xml-builder": "3.972.31",
         "picomatch": "$picomatch",
@@ -225,7 +225,9 @@
             "domutils": "4.1.0",
             "parse5": "8.1.1"
         },
-        "semver": "$semver"
+        "semver": "$semver",
+        "ws": "8.23.4",
+        "js-yaml": "4.3.3"
     },
     "workspaces": [
         "src/apps/cli",
