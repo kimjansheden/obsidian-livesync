@@ -11,6 +11,7 @@ import { minify } from "terser";
 import inlineWorkerPlugin from "esbuild-plugin-inline-worker";
 import { terserOption } from "./terser.config.mjs";
 import path from "node:path";
+import { minimatchWebKit } from "./scripts/minimatch-webkit.mjs";
 import {
     RELEASE_MARKER_CONSTANT,
     enforceReleaseMarker,
@@ -221,6 +222,7 @@ const context = await esbuild.context({
     dropLabels: prod && !keepTest ? ["TEST", "DEV"] : [],
     // keepNames: true,
     plugins: [
+        minimatchWebKit,
         moduleAliasPlugin,
         inlineWorkerPlugin({
             external: externals,

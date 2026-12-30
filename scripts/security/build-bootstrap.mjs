@@ -3,6 +3,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { gzipSync } from "node:zlib";
 import esbuild from "esbuild";
+import { minimatchWebKit } from "../minimatch-webkit.mjs";
 import { enforceReleaseMarker, readReleaseNumber, releaseMarkerText } from "./verify-release-marker.mjs";
 
 const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -42,6 +43,7 @@ export async function buildBootstrap() {
         platform: "browser",
         external: ["obsidian"],
         minify: true,
+        plugins: [minimatchWebKit],
         define: {
             LIVESYNC_BOOTSTRAP_BASELINE_SHA256: JSON.stringify(baselineSha256),
             SECURITY_RELEASE_MARKER: JSON.stringify(releaseMarkerText(security)),
