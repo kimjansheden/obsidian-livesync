@@ -3,7 +3,7 @@ export interface QueueSnapshotStore {
     get<T>(key: string): Promise<T>;
     set(key: string, value: unknown): Promise<unknown>;
     del?(key: string): Promise<void>;
-    keys?(): Promise<IDBValidKey[]>;
+    keys?(query?: IDBValidKey | IDBKeyRange): Promise<IDBValidKey[]>;
 }
 export interface QueueDocumentRecord<T> {
     doc: T;
@@ -28,6 +28,10 @@ const WRITE_BATCH = 100;
 type Change<T> = { id: string; record: QueueDocumentRecord<T> | undefined };
 type Journal<T> = { count: string; changes: Change<T>[] };
 const countOf = (count: number) => count.toString(16).padStart(16, "0");
+function queueKeyRange(): IDBKeyRange | undefined {
+    if (typeof IDBKeyRange === "undefined") return undefined;
+    return IDBKeyRange.bound(QUEUE_RECORD_PREFIX, `${QUEUE_RECORD_PREFIX}\uffff`);
+}
 const keyOf = (id: string) => `${QUEUE_RECORD_PREFIX}${encodeURIComponent(id)}`;
 const markerOf = <T>(count: string): QueueSnapshot<T> => ({
     queued: [],
@@ -79,7 +83,7 @@ export class ReplicationQueuePersistence<T extends { _id: string }> {
         }
         if (!store.keys) throw new Error("The replication queue requires key enumeration");
         const records: QueueDocumentRecord<T>[] = [];
-        for (const key of await store.keys()) {
+        for (const key of await store.keys(queueKeyRange())) {
             if (typeof key !== "string" || !key.startsWith(QUEUE_RECORD_PREFIX)) continue;
             const record = await store.get<QueueDocumentRecord<T> | null>(key);
             if (record === null) continue;
@@ -109,7 +113,7 @@ export class ReplicationQueuePersistence<T extends { _id: string }> {
         if (!store.keys) throw new Error("The replication queue requires key enumeration");
         const ids = new Set(changes.filter((change) => change.record).map((change) => change.id));
         for (const { id, record } of changes) if (record) await store.set(keyOf(id), record);
-        for (const key of await store.keys()) {
+        for (const key of await store.keys(queueKeyRange())) {
             if (
                 typeof key === "string" &&
                 key.startsWith(QUEUE_RECORD_PREFIX) &&
