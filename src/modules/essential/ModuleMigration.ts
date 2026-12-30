@@ -17,6 +17,7 @@ import {
     readAsBlob,
 } from "@vrtmrz/livesync-commonlib/compat/common/utils";
 import {
+    COMPROMISED_CHUNK_SCAN_RECEIPT_KEY,
     countCompromisedChunks,
     countCompromisedChunksSinceReceipt,
 } from "@vrtmrz/livesync-commonlib/compat/pouchdb/negotiation";
@@ -29,6 +30,7 @@ import {
     runStartupEntryLifecycle,
 } from "@/serviceFeatures/configuredStartupLifecycle.ts";
 import { disableLegacyBulkChunkPreSend } from "@/common/compatibilitySettings.ts";
+import { compatGlobal, type CompatTimeoutHandle } from "@vrtmrz/livesync-commonlib/compat/common/coreEnvFunctions";
 
 type ErrorInfo = {
     path: string;
@@ -42,6 +44,11 @@ type ErrorInfo = {
 const INCOMPLETE_DOCUMENT_NOTICE_GROUP = "startup-integrity-check";
 
 export class ModuleMigration extends AbstractModule<LiveSyncCore> {
+    private preparedChunkReceipt?: Promise<unknown>;
+    private chunkReceiptTimer?: CompatTimeoutHandle;
+    private mayRefreshChunkReceipt = false;
+    private chunkReceiptRefresh?: Promise<unknown>;
+
     constructor(
         core: LiveSyncCore,
         private readonly waitForCompatibilityReview: () => Promise<void> = () => Promise.resolve()
@@ -322,6 +329,8 @@ export class ModuleMigration extends AbstractModule<LiveSyncCore> {
     }
 
     async hasCompromisedChunks(): Promise<boolean> {
+        const preparedReceipt = this.preparedChunkReceipt;
+        this.preparedChunkReceipt = undefined;
         Logger(`Checking for compromised chunks...`, LOG_LEVEL_VERBOSE);
         if (!this.settings.encrypt) {
             // If not encrypted, we do not need to check for compromised chunks.
@@ -330,7 +339,11 @@ export class ModuleMigration extends AbstractModule<LiveSyncCore> {
         // Check local database for compromised chunks
         const localCompromised =
             this.settings.remoteType === REMOTE_MINIO
-                ? await countCompromisedChunksSinceReceipt(this.localDatabase.localDatabase, this.core.kvDB)
+                ? await countCompromisedChunksSinceReceipt(
+                      this.localDatabase.localDatabase,
+                      this.core.kvDB,
+                      preparedReceipt
+                  )
                 : await countCompromisedChunks(this.localDatabase.localDatabase);
         const remote = this.services.replicator.getActiveReplicator();
         const remoteCompromised = this.services.API.isOnline ? await remote?.countCompromisedChunks() : 0;
@@ -343,6 +356,7 @@ export class ModuleMigration extends AbstractModule<LiveSyncCore> {
             return false;
         }
         if (remoteCompromised === 0 && localCompromised === 0) {
+            this.mayRefreshChunkReceipt = true;
             return true;
         }
         Logger(
@@ -380,6 +394,37 @@ export class ModuleMigration extends AbstractModule<LiveSyncCore> {
         return true;
     }
 
+    private keepChunkReceiptCurrent(): void {
+        if (!this.mayRefreshChunkReceipt || this.chunkReceiptTimer !== undefined) return;
+        this.chunkReceiptTimer = compatGlobal.setTimeout(() => {
+            this.chunkReceiptTimer = undefined;
+            const { API, appLifecycle, database, replication } = this.services;
+            if (
+                API.isMobile?.() !== true ||
+                !this.settings.encrypt ||
+                this.settings.remoteType !== REMOTE_MINIO ||
+                !appLifecycle.isReady() ||
+                appLifecycle.isSuspended() ||
+                appLifecycle.hasUnloaded() ||
+                !database.isDatabaseReady() ||
+                this.chunkReceiptRefresh ||
+                replication.replicationCycleCount.value !== 0 ||
+                replication.replicationResultCount.value !== 0 ||
+                replication.databaseQueueCount.value !== 0 ||
+                replication.storageApplyingCount.value !== 0
+            )
+                return;
+
+            // Check new local revisions while the stores are available. Next startup still validates the receipt.
+            this.chunkReceiptRefresh = countCompromisedChunksSinceReceipt(
+                this.localDatabase.localDatabase,
+                this.core.kvDB
+            ).finally(() => {
+                this.chunkReceiptRefresh = undefined;
+            });
+        }, 350);
+    }
+
     async _everyOnFirstInitialize(): Promise<boolean> {
         return await runConfiguredStartupLifecycle({
             databaseReady: this.localDatabase.isReady,
@@ -406,6 +451,19 @@ export class ModuleMigration extends AbstractModule<LiveSyncCore> {
     }
     override onBindFunction(core: LiveSyncCore, services: typeof core.services): void {
         super.onBindFunction(core, services);
+        services.appLifecycle.onSettingLoaded.addHandler(() => {
+            if (
+                services.API.isMobile?.() === true &&
+                this.settings.encrypt &&
+                this.settings.remoteType === REMOTE_MINIO
+            ) {
+                const store = this.core.kvDB;
+                this.preparedChunkReceipt = store
+                    .get<unknown>(COMPROMISED_CHUNK_SCAN_RECEIPT_KEY)
+                    .catch((): undefined => undefined);
+            }
+            return Promise.resolve(true);
+        }, 15);
         services.appLifecycle.onLayoutReady.addHandler(this._everyOnLayoutReady.bind(this));
         services.appLifecycle.onFirstInitialise.addHandler(this._everyOnFirstInitialize.bind(this));
         services.appLifecycle.onScanningStartupIssues.addHandler(
@@ -413,5 +471,19 @@ export class ModuleMigration extends AbstractModule<LiveSyncCore> {
         );
         services.appLifecycle.onSuspending.addHandler(this.stopIncompleteDocumentCheck.bind(this), 1000);
         services.appLifecycle.onUnload.addHandler(this.stopIncompleteDocumentCheck.bind(this), 1000);
+        if (services.API.isMobile?.() === true) {
+            const { replicationCycleCount, storageApplyingCount } = services.replication;
+            const keepReceipt = ({ value }: { value: number }) => {
+                if (value === 0) this.keepChunkReceiptCurrent();
+            };
+            replicationCycleCount.onChanged(keepReceipt);
+            storageApplyingCount.onChanged(keepReceipt);
+            services.appLifecycle.onUnload.addHandler(() => {
+                compatGlobal.clearTimeout(this.chunkReceiptTimer);
+                replicationCycleCount.offChanged(keepReceipt);
+                storageApplyingCount.offChanged(keepReceipt);
+                return Promise.resolve(true);
+            });
+        }
     }
 }

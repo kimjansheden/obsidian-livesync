@@ -3,11 +3,13 @@ import { REMOTE_MINIO, type RemoteDBSettings } from "@vrtmrz/livesync-commonlib/
 import { LiveSyncJournalReplicator } from "@vrtmrz/livesync-commonlib/compat/replication/journal/LiveSyncJournalReplicator";
 import type { LiveSyncAbstractReplicator } from "@vrtmrz/livesync-commonlib/compat/replication/LiveSyncAbstractReplicator";
 import type { LiveSyncCore } from "@/main";
+import { compatGlobal, type CompatTimeoutHandle } from "@vrtmrz/livesync-commonlib/compat/common/coreEnvFunctions";
 import { AbstractModule } from "@/modules/AbstractModule";
 
 export class ModuleReplicatorMinIO extends AbstractModule {
     /** Whether the application has resumed since it was loaded, which the start-up does first. */
     private resumedOnce = false;
+    private startupListingTimer?: CompatTimeoutHandle;
     private prepared?: {
         replicator: LiveSyncJournalReplicator;
         settings: string;
@@ -19,6 +21,7 @@ export class ModuleReplicatorMinIO extends AbstractModule {
         if (
             !this.services.API.isMobile() ||
             isApplicationHidden() ||
+            this.resumedOnce ||
             this.prepared ||
             !this.settings.isConfigured ||
             !this.settings.syncOnStart ||
@@ -45,6 +48,8 @@ export class ModuleReplicatorMinIO extends AbstractModule {
     }
 
     private async stopPreparedListing(): Promise<boolean> {
+        compatGlobal.clearTimeout(this.startupListingTimer);
+        this.startupListingTimer = undefined;
         const prepared = this.prepared;
         if (prepared) {
             prepared.replicator.retainStartupPreparationOnClose = undefined;
@@ -117,7 +122,16 @@ export class ModuleReplicatorMinIO extends AbstractModule {
     }
 
     override onBindFunction(core: LiveSyncCore, services: typeof core.services): void {
-        services.appLifecycle.onSettingLoaded.addHandler(() => this.prepareStartupListing(), 50);
+        services.appLifecycle.onSettingLoaded.addHandler(() => {
+            if (this.services.API.isMobile() && this.startupListingTimer === undefined) {
+                // Prewarm the connection without putting SDK setup on the settings lifecycle's critical path.
+                this.startupListingTimer = compatGlobal.setTimeout(() => {
+                    this.startupListingTimer = undefined;
+                    void this.prepareStartupListing();
+                }, 0);
+            }
+            return Promise.resolve(true);
+        }, 50);
         services.appLifecycle.onSuspending.addHandler(() =>
             this.prepared?.taken ? Promise.resolve(true) : this.stopPreparedListing()
         );

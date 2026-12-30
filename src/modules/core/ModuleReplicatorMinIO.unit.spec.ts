@@ -104,7 +104,11 @@ describe("owned startup listing preparation", () => {
             prepareRemoteListing,
             close,
             setup,
-            start: onSettingLoaded.addHandler.mock.calls[0][0] as () => Promise<boolean>,
+            start: async () => {
+                const result = await (onSettingLoaded.addHandler.mock.calls[0][0] as () => Promise<boolean>)();
+                await new Promise((resolve) => setTimeout(resolve, 0));
+                return result;
+            },
             stop: onUnload.addHandler.mock.calls[0][0] as () => Promise<boolean>,
         };
     }

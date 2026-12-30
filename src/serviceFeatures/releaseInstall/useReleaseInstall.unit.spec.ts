@@ -120,7 +120,7 @@ function createHost(
         plugins: manager,
     };
     plugin.app = app;
-    const handlers = { settingLoaded: [] as Handler[], layoutReady: [] as Handler[] };
+    const handlers = { settingLoaded: [] as Handler[], layoutReady: [] as Handler[], resumed: [] as Handler[] };
     const logs: string[] = [];
     const lifecycle = { unloaded: false, ready: true };
     const reactive = (value: number) => ({ value });
@@ -132,6 +132,7 @@ function createHost(
         appLifecycle: {
             onSettingLoaded: { addHandler: (handler: Handler) => void handlers.settingLoaded.push(handler) },
             onLayoutReady: { addHandler: (handler: Handler) => void handlers.layoutReady.push(handler) },
+            onResumed: { addHandler: (handler: Handler) => void handlers.resumed.push(handler) },
             isReady: () => lifecycle.ready,
         },
         control: { hasUnloaded: () => lifecycle.unloaded },
@@ -194,8 +195,10 @@ function createHost(
         start: async () => {
             await run("settingLoaded");
             await run("layoutReady");
+            await run("resumed");
         },
         loadSettings: () => run("settingLoaded"),
+        resume: () => run("resumed"),
         folderBefore: adapter.snapshot(),
     };
 }
@@ -622,18 +625,16 @@ describe("with trusted keys", () => {
         host.bindings.isAppHidden.mockReturnValue(true);
 
         await host.start();
-        // Staged and backed up, and then waiting.
-        await vi.waitFor(() => expect(stage).toHaveBeenCalledOnce(), {
-            timeout: 5000,
-        });
-        await new Promise((resolve) => setTimeout(resolve, 2500));
-        expect(host.manager.unloadPlugin).not.toHaveBeenCalled();
-        host.services.replicator.boundedRemoteActivityCount.value = 0;
-        await new Promise((resolve) => setTimeout(resolve, 2500));
-        expect(host.manager.unloadPlugin).not.toHaveBeenCalled();
-        expect(activate).not.toHaveBeenCalled();
+        await new Promise((resolve) => setTimeout(resolve, 1250));
+        expect(host.readPackage).not.toHaveBeenCalled();
+        expect(stage).not.toHaveBeenCalled();
 
         host.bindings.isAppHidden.mockReturnValue(false);
+        await host.resume();
+        await new Promise((resolve) => setTimeout(resolve, 1250));
+        expect(host.readPackage).not.toHaveBeenCalled();
+        expect(activate).not.toHaveBeenCalled();
+        host.services.replicator.boundedRemoteActivityCount.value = 0;
 
         await vi.waitFor(() => expect(host.notices).toHaveLength(1), { timeout: 10_000, interval: 50 });
         // The mobile app cannot load a plug-in again within one process; the next start loads the release.

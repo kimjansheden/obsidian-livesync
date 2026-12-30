@@ -10,6 +10,7 @@ import { compatGlobal, type CompatTimeoutHandle } from "@vrtmrz/livesync-commonl
 import { sha256Hex } from "./releaseBytes";
 import {
     DEFAULT_RELEASE_INSTALL_COORDINATOR_TIMINGS,
+    isIdleForInstall,
     ReleaseInstallCoordinator,
     type ReleaseInstallActivity,
     type ReleasePackageFile,
@@ -310,10 +311,40 @@ export function useReleaseInstall(
         });
     }
 
-    function lookAtVault() {
+    let mobileScanRequested = false;
+    let mobileHasResumed = false;
+    let mobileScanTimer: CompatTimeoutHandle | undefined;
+
+    function scanForPackages() {
         coordinator?.scan().catch((error: unknown) => {
             log(`Looking for release packages failed: ${String(error)}`, LOG_LEVEL_INFO);
         });
+    }
+
+    function scheduleMobileScan() {
+        if (!mobileScanRequested || !mobileHasResumed || mobileScanTimer !== undefined) return;
+        mobileScanTimer = compatGlobal.setTimeout(() => {
+            mobileScanTimer = undefined;
+            if (host.services.control.hasUnloaded()) return;
+            const activity = currentActivity();
+            if (activity.hiddenOnMobile) return;
+            if (!isIdleForInstall(activity)) {
+                scheduleMobileScan();
+                return;
+            }
+            mobileScanRequested = false;
+            scanForPackages();
+        }, DEFAULT_RELEASE_INSTALL_COORDINATOR_TIMINGS.idlePollMs);
+    }
+
+    function lookAtVault() {
+        if (!host.services.API.isMobile()) {
+            scanForPackages();
+            return;
+        }
+        // Package decoding and verification can compete with the first receive on a mobile WebView.
+        mobileScanRequested = true;
+        scheduleMobileScan();
     }
 
     /** Look again when a package file is created, modified or renamed, once the changes have settled. */
@@ -349,6 +380,14 @@ export function useReleaseInstall(
         }
         return true;
     });
+    if (host.services.API.isMobile()) {
+        host.services.appLifecycle.onResumed.addHandler(() => {
+            mobileHasResumed = true;
+            scheduleMobileScan();
+            return Promise.resolve(true);
+        });
+        plugin.register(() => compatGlobal.clearTimeout(mobileScanTimer));
+    }
     host.services.appLifecycle.onLayoutReady.addHandler(() => {
         // With the feature off nothing watches the vault, and no package file is read.
         if (coordinator) {

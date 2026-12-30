@@ -26,4 +26,28 @@ describe("deferred physical attachments", () => {
         expect(reflect).toHaveBeenCalledWith(note, note);
         expect(prepare).toHaveBeenCalledWith(note, false);
     });
+
+    it("waits for attachment protection before any storage or database mutation", async () => {
+        const handler = Object.create(ServiceFileHandler.prototype) as ServiceFileHandler;
+        const target = "Archive/preserved.png" as FilePathWithPrefix;
+        let allowProtection!: (value: boolean) => void;
+        const protection = new Promise<boolean>((resolve) => {
+            allowProtection = resolve;
+        });
+        handler.isAttachmentProtected = vi.fn(() => protection);
+        const remove = vi.spyOn(ServiceFileHandlerBase.prototype, "deleteFileFromDB").mockResolvedValue(true);
+        const reflect = vi.spyOn(ServiceFileHandlerBase.prototype, "dbToStorage").mockResolvedValue(true);
+        const deletion = handler.deleteFileFromDB(target as unknown as FilePath);
+        const reflection = handler.dbToStorage(target, target as unknown as FilePath);
+
+        await Promise.resolve();
+        expect(remove).not.toHaveBeenCalled();
+        expect(reflect).not.toHaveBeenCalled();
+
+        allowProtection(true);
+        await expect(deletion).resolves.toBe(true);
+        await expect(reflection).resolves.toBe(true);
+        expect(remove).not.toHaveBeenCalled();
+        expect(reflect).not.toHaveBeenCalled();
+    });
 });
